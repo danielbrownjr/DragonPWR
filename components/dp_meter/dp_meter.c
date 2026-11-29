@@ -157,8 +157,8 @@ esp_err_t dp_meter_start(void)
         err = uart_set_pin(DP_METER_UART, DP_PIN_METER_TX, DP_PIN_METER_RX,
                            UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (err == ESP_OK) {
-        frame_monitor_enabled = uart_enable_intr_mask(DP_METER_UART, UART_FRAM_ERR_INT_ENA_M) == ESP_OK &&
-            (REG_READ(UART_INT_ENA_REG(DP_METER_UART)) & UART_FRAM_ERR_INT_ENA_M) != 0;
+        frame_monitor_enabled = uart_enable_intr_mask(DP_METER_UART, UART_FRM_ERR_INT_ENA_M) == ESP_OK &&
+            (REG_READ(UART_INT_ENA_REG(DP_METER_UART)) & UART_FRM_ERR_INT_ENA_M) != 0;
     }
     if (err == ESP_OK &&
         xTaskCreate(meter_task, "dp_meter", 3072, NULL, 1, NULL) != pdPASS)
