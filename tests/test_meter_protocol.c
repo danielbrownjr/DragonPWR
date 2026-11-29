@@ -71,8 +71,56 @@ static int stock_receive(void *ctx, uint8_t *bytes, size_t count, unsigned ms)
     bytes[0]=1; bytes[1]=2; bytes[2]=3; bytes[3]=m->checksum;
     return m->reply_count;
 }
+/* A late position-2 response remains in RX through the idle interval.
+ * Without recovery the following position-1 checksum deterministically fails. */
+typedef struct { uint8_t ring[320]; size_t count; bool error; unsigned sends; } late_io_t;
+static bool late_send(void *ctx, const uint8_t *bytes, size_t count)
+{
+    late_io_t *m=ctx;
+    assert(count==2 && m->count+3<=sizeof(m->ring));
+    ++m->sends;
+    m->ring[m->count++]=0x0a;
+    m->ring[m->count++]=0x04;
+    m->ring[m->count++]=(uint8_t)~(bytes[0]+bytes[1]+0x0a+0x04);
+    return true;
+}
+static int late_receive(void *ctx, uint8_t *bytes, size_t count, unsigned ms)
+{
+    late_io_t *m=ctx;
+    assert(ms==0 || ms==30);
+    if(m->error)return -1;
+    size_t n=m->count<count?m->count:count;
+    for(size_t i=0;i<n;++i)bytes[i]=m->ring[i];
+    for(size_t i=n;i<m->count;++i)m->ring[i-n]=m->ring[i];
+    m->count-=n;
+    return (int)n;
+}
+static void test_resync(void)
+{
+    late_io_t m={0};
+    const dp_meter_io_t io={.ctx=&m,.send=late_send,.receive=late_receive};
+    const uint8_t prior[]={0xa5,0x01};
+    dp_meter_tx_diag_t d;
+    uint32_t value=0,discarded=0;
+    assert(late_send(&m,prior,2)); /* delayed response already buffered */
+    assert(!dp_meter_stock_transaction(&io,0x00,2,&value,&d));
+    assert(d.result==DP_METER_TX_CHECKSUM && m.count==3);
+    assert(dp_meter_resync_drain(&io,&discarded));
+    assert(discarded==3 && m.count==0 && m.sends==2);
+    assert(dp_meter_stock_transaction(&io,0x00,2,&value,&d));
+    assert(value==0x0a04 && m.count==0 && m.sends==3);
+    assert(dp_meter_resync_drain(&io,&discarded) && discarded==0);
+    m.count=sizeof(m.ring);
+    assert(!dp_meter_resync_drain(&io,&discarded) && discarded==256 && m.count==64);
+    assert(dp_meter_resync_drain(&io,&discarded) && discarded==64 && m.count==0);
+    m.error=true;
+    assert(!dp_meter_resync_drain(&io,&discarded) && discarded==0);
+    assert(m.sends==3);
+}
+
 int main(void)
 {
+    test_resync();
     uint8_t req[2];
     uint32_t value = 123;
     assert(dp_meter_request(0x26, 3, req));

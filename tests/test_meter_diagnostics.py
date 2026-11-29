@@ -32,11 +32,14 @@ int main(void) {
 #define F(o,k) cJSON_GetObjectItemCaseSensitive(o,k)
     cJSON *j = meter_diag_get(NULL);
     assert(j && !strcmp(F(F(j,"last_failure"),"reason")->valuestring,"none"));
-    assert(!strcmp(F(j,"experiment")->valuestring,"stock_transport_full_sweep"));
+    assert(!strcmp(F(j,"experiment")->valuestring,"stock_transport_full_sweep_resync"));
     assert(F(j,"burst_positions")->valueint==15);
     assert(!F(j,"burst_success_mask"));
     cJSON_Delete(j);
     fixture.now_us=200;
+    fixture.resync_attempts=3;
+    fixture.resync_discarded_bytes=5;
+    fixture.resync_deferred=1;
     fixture.frame_monitor_enabled=true;
     fixture.position_attempts[7]=3;
     fixture.position_timeouts[7]=1;
@@ -50,6 +53,9 @@ int main(void) {
     j=meter_diag_get(NULL);
     assert(j && !error);
     assert(F(j,"now_us")->valueint==200);
+    assert(F(j,"resync_attempts")->valueint==3);
+    assert(F(j,"resync_discarded_bytes")->valueint==5);
+    assert(F(j,"resync_deferred")->valueint==1);
     assert(cJSON_IsTrue(F(j,"frame_monitor_enabled")));
     assert(cJSON_GetArraySize(F(j,"positions"))==15);
     assert(F(cJSON_GetArrayItem(F(j,"positions"),7),"timeouts")->valueint==1);

@@ -95,14 +95,40 @@ static void meter_task(void *arg)
 {
     (void)arg;
     TickType_t last = xTaskGetTickCount();
+    bool resync_pending = false;
     for (;;) {
-        /* Stock start-to-start gate, approximately 100 ticks. */
+        /* 1000 ms eligibility gate evaluated in 500 ms sleeps. */
         TickType_t now = xTaskGetTickCount();
         if ((TickType_t)(now - last) < pdMS_TO_TICKS(1000)) {
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
         last = now;
+        if (resync_pending) {
+            /* The failed sweep has already had the normal inter-sweep idle.
+             * Drain only on this recovery path; never disturb clean traffic. */
+            const dp_meter_io_t io = {.receive = receive_reply};
+            uint32_t discarded = 0;
+            ++working.resync_attempts;
+            drain_events();
+            bool empty = dp_meter_resync_drain(&io, &discarded);
+            working.resync_discarded_bytes += discarded;
+            size_t buffered = 0;
+            if (!empty ||
+                uart_get_buffered_data_len(DP_METER_UART, &buffered) != ESP_OK ||
+                buffered != 0 ||
+                REG_GET_FIELD(UART_STATUS_REG(DP_METER_UART), UART_RXFIFO_CNT) != 0) {
+                ++working.resync_deferred;
+                drain_events();
+                portENTER_CRITICAL(&lock);
+                diagnostics = working;
+                portEXIT_CRITICAL(&lock);
+                vTaskDelay(pdMS_TO_TICKS(500));
+                continue; /* Remain INVALID; no new request into a nonempty RX. */
+            }
+            resync_pending = false;
+            drain_events();
+        }
         dp_meter_snapshot_t s = {.status = DP_METER_INVALID};
         read_index = 0;
         working.attempt_us = esp_timer_get_time();
@@ -122,6 +148,7 @@ static void meter_task(void *arg)
             working.failure_us = s.sampled_us;
             working.failure_sweep = working.sweep;
             working.failed_partial = s;
+            resync_pending = working.sweep.valid_mask != 0x7fffu;
             if (working.sweep.mismatch_mask) {
                 ++working.config_mismatches;
                 working.failed_read_index = 0;
