@@ -66,7 +66,7 @@ static bool read_reg(void *ctx, uint8_t reg, size_t width, uint32_t *value)
     send_us = rx_us = guard_us = 0;
     bool ok = dp_meter_stock_transaction(&io, reg, width, value, &tx);
     ++working.transaction_counts[tx.result];
-    if (read_index >= DP_METER_STOCK_BURST_COUNT) return false;
+    if (read_index >= 15) return false;
     ++working.position_attempts[read_index];
     if (tx.result == DP_METER_TX_TIMEOUT) {
         ++working.position_timeouts[read_index];
@@ -109,19 +109,26 @@ static void meter_task(void *arg)
         portENTER_CRITICAL(&lock);
         diagnostics.attempt_us = working.attempt_us;
         portEXIT_CRITICAL(&lock);
-        working.burst_success_mask = dp_meter_stock_burst(read_reg, NULL);
+        dp_meter_sweep_observed(&s, read_reg, NULL, &working.sweep);
         s.sampled_us = esp_timer_get_time();
         drain_events();
         ++working.sweeps;
         working.completed_us = s.sampled_us;
         working.frame_monitor_enabled = frame_monitor_enabled;
-        if (working.burst_success_mask == 0x3fu) {
+        if (s.status == DP_METER_FRESH) {
             ++working.successful_sweeps;
             working.success_us = s.sampled_us;
         } else {
             working.failure_us = s.sampled_us;
+            working.failure_sweep = working.sweep;
+            working.failed_partial = s;
+            if (working.sweep.mismatch_mask) {
+                ++working.config_mismatches;
+                working.failed_read_index = 0;
+                working.last_failure = (dp_meter_tx_diag_t){0};
+                working.last_send_us = working.last_rx_us = working.last_guard_us = working.prior_success_us = 0;
+            }
         }
-        /* No configuration/coefficient qualification: never publish scaled data. */
         working.stack_high_water = uxTaskGetStackHighWaterMark(NULL);
         portENTER_CRITICAL(&lock);
         latest = s;
