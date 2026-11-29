@@ -7,7 +7,7 @@ bool dp_meter_request(uint8_t reg, size_t width, uint8_t out[2])
     switch (reg) {
     case 0x00: case 0x01: case 0x02: case 0x13:
     case 0x23: case 0x70: case 0x72: case 0x73: expected = 2; break;
-    case 0x24: case 0x26: expected = 3; break;
+    case 0x24: case 0x25: case 0x26: expected = 3; break;
     case 0x2c: expected = 4; break;
     default: return false;
     }
@@ -206,4 +206,47 @@ bool dp_meter_transaction(const dp_meter_io_t *io, uint8_t reg,
 {
     dp_meter_tx_diag_t diag;
     return dp_meter_transaction_observed(io, reg, width, value, &diag);
+}
+
+/* No pre-flush, no trailing guard, no retry. Checksum/length still required. */
+bool dp_meter_stock_transaction(const dp_meter_io_t *io, uint8_t reg,
+    size_t width, uint32_t *value, dp_meter_tx_diag_t *d)
+{
+    uint8_t req[2];
+    *d = (dp_meter_tx_diag_t){.reg = reg, .width = (uint8_t)width};
+    if (!dp_meter_request(reg, width, req) || !value) {
+        d->result = DP_METER_TX_ARGUMENT; return false;
+    }
+    if (!io->send(io->ctx, req, sizeof(req))) {
+        d->result = DP_METER_TX_SEND; return false;
+    }
+    d->receive_attempted = true;
+    /* Adapter maps 30 ms to exactly three RTOS ticks at 100 Hz. */
+    d->received = io->receive(io->ctx, d->reply, width + 1, 30);
+    if (d->received != (int)(width + 1)) {
+        d->result = d->received < 0 ? DP_METER_TX_RX_ERROR :
+                    d->received == 0 ? DP_METER_TX_TIMEOUT : DP_METER_TX_LENGTH;
+        return false;
+    }
+    uint8_t sum = (uint8_t)(req[0] + req[1]);
+    for (size_t i = 0; i < width; ++i) sum = (uint8_t)(sum + d->reply[i]);
+    d->expected_checksum = (uint8_t)(sum ^ 0xffu);
+    d->checksum_available = true;
+    if (!dp_meter_decode(reg, width, d->reply, (size_t)d->received, value)) {
+        d->result = DP_METER_TX_CHECKSUM; return false;
+    }
+    return true;
+}
+
+uint16_t dp_meter_stock_burst(dp_meter_read_fn read, void *ctx)
+{
+    /* Replace stock Energy_PA and RIF with non-destructive same-width reads. */
+    static const uint8_t regs[DP_METER_STOCK_BURST_COUNT] = {0x26,0x24,0x2c,0x25,0x23,0x00};
+    static const size_t widths[DP_METER_STOCK_BURST_COUNT] = {3,3,4,3,2,2};
+    uint16_t mask = 0;
+    for (unsigned i = 0; i < DP_METER_STOCK_BURST_COUNT; ++i) {
+        uint32_t raw = 0;
+        if (read(ctx, regs[i], widths[i], &raw)) mask |= (uint16_t)(1u << i);
+    }
+    return mask;
 }
