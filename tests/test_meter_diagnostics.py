@@ -32,6 +32,9 @@ int main(void) {
 #define F(o,k) cJSON_GetObjectItemCaseSensitive(o,k)
     cJSON *j = meter_diag_get(NULL);
     assert(j && !strcmp(F(F(j,"last_failure"),"reason")->valuestring,"none"));
+    assert(!strcmp(F(j,"experiment")->valuestring,"stock_transport_full_sweep"));
+    assert(F(j,"burst_positions")->valueint==15);
+    assert(!F(j,"burst_success_mask"));
     cJSON_Delete(j);
     fixture.now_us=200;
     fixture.frame_monitor_enabled=true;
