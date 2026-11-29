@@ -982,8 +982,11 @@ static esp_err_t meter_diag_get(httpd_req_t *req)
     cJSON *root = cJSON_CreateObject();
     if (!root) goto fail;
 #define NUM(obj, key, value) do { if (!cJSON_AddNumberToObject(obj, key, value)) goto fail; } while (0)
-    if (!cJSON_AddStringToObject(root, "experiment", "stock_transport_full_sweep")) goto fail;
+    if (!cJSON_AddStringToObject(root, "experiment", "stock_transport_full_sweep_resync")) goto fail;
     NUM(root, "burst_positions", 15);
+    NUM(root, "resync_attempts", d.resync_attempts);
+    NUM(root, "resync_discarded_bytes", d.resync_discarded_bytes);
+    NUM(root, "resync_deferred", d.resync_deferred);
     NUM(root, "now_us", d.now_us);
     if (!cJSON_AddBoolToObject(root, "frame_monitor_enabled", d.frame_monitor_enabled)) goto fail;
     NUM(root, "uart_data_events", d.uart_data_events);
