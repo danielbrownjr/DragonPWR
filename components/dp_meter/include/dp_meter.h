@@ -11,6 +11,7 @@ dp_meter_snapshot_t dp_meter_snapshot(void);
 typedef struct {
     uint32_t sweeps, successful_sweeps, transaction_counts[DP_METER_TX_COUNT];
     uint32_t config_mismatches, preflush_bytes, preflush_query_errors;
+    uint32_t resync_attempts, resync_discarded_bytes, resync_deferred;
     uint32_t uart_parity, uart_frame, uart_fifo_overflow, uart_buffer_full;
     uint32_t stack_high_water;
     int64_t attempt_us, completed_us, success_us, failure_us;
