@@ -59,7 +59,7 @@ typedef struct {
 } dp_meter_tx_diag_t;
 
 typedef struct {
-    uint16_t valid_mask; /* bits 0..14 in existing sweep order */
+    uint16_t valid_mask; /* bits 0..14 in canonical logical order */
     uint8_t mismatch_mask; /* configuration order: 00, 01, 02, 13 */
     uint32_t reread[4];
 } dp_meter_sweep_diag_t;
@@ -75,3 +75,7 @@ void dp_meter_sweep_observed(dp_meter_snapshot_t *s, dp_meter_read_fn read,
 uint16_t dp_meter_stock_burst(dp_meter_read_fn read, void *ctx);
 bool dp_meter_stock_transaction(const dp_meter_io_t *io, uint8_t reg,
     size_t width, uint32_t *value, dp_meter_tx_diag_t *diag);
+
+/* Bounded zero-wait drain after a failed transaction, never on success path.
+ * Returns false on error or if the drain budget is exhausted. */
+bool dp_meter_resync_drain(const dp_meter_io_t *io, uint32_t *discarded);
