@@ -250,3 +250,16 @@ uint16_t dp_meter_stock_burst(dp_meter_read_fn read, void *ctx)
     }
     return mask;
 }
+
+bool dp_meter_resync_drain(const dp_meter_io_t *io, uint32_t *discarded)
+{
+    uint8_t bytes[32];
+    *discarded = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        int n = io->receive(io->ctx, bytes, sizeof(bytes), 0);
+        if (n < 0 || n > (int)sizeof(bytes)) return false;
+        *discarded += (uint32_t)n;
+        if (n == 0) return true;
+    }
+    return false; /* No request until a subsequent drain observes empty RX. */
+}
