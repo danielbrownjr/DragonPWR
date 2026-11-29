@@ -19,6 +19,7 @@ typedef struct {
     dp_meter_sweep_diag_t sweep, failure_sweep;
     dp_meter_snapshot_t failed_partial;
     uint32_t position_attempts[15], position_timeouts[15];
+    uint16_t burst_success_mask; /* C: physical positions, not the logical validity mask */
     uint32_t uart_data_events, uart_data_bytes, uart_break;
     bool frame_monitor_enabled;
     int64_t now_us, last_send_us, last_rx_us, last_guard_us, prior_success_us;

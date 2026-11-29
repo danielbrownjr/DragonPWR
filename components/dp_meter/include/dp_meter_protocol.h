@@ -68,3 +68,10 @@ bool dp_meter_transaction_observed(const dp_meter_io_t *io, uint8_t reg,
     size_t width, uint32_t *value, dp_meter_tx_diag_t *diag);
 void dp_meter_sweep_observed(dp_meter_snapshot_t *s, dp_meter_read_fn read,
     void *ctx, dp_meter_sweep_diag_t *diag);
+
+/* Diagnostic-only stock-shaped burst; bits 0..5 are physical positions.
+ * No public measurement is qualified by this experiment. */
+#define DP_METER_STOCK_BURST_COUNT 6u
+uint16_t dp_meter_stock_burst(dp_meter_read_fn read, void *ctx);
+bool dp_meter_stock_transaction(const dp_meter_io_t *io, uint8_t reg,
+    size_t width, uint32_t *value, dp_meter_tx_diag_t *diag);

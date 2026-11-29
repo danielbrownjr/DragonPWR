@@ -46,6 +46,31 @@ static int mock_receive(void *ctx, uint8_t *bytes, size_t count, unsigned ms)
     if (m->extra) bytes[0] = 0xff;
     return m->guard_error ? -1 : m->extra ? 1 : 0;
 }
+static bool stock_read(void *ctx, uint8_t reg, size_t width, uint32_t *value)
+{
+    fake_t *f = ctx;
+    const uint8_t order[] = {0x26,0x24,0x2c,0x25,0x23,0x00};
+    const size_t widths[] = {3,3,4,3,2,2};
+    assert(f->calls < DP_METER_STOCK_BURST_COUNT);
+    assert(reg == order[f->calls] && width == widths[f->calls]);
+    uint8_t req[2];
+    assert(dp_meter_request(reg, width, req));
+    *value = reg;
+    return ++f->calls != f->fail_at;
+}
+static bool stock_send(void *ctx, const uint8_t *bytes, size_t count)
+{
+    mock_io_t *m = ctx;
+    assert(m->step++ == 0 && count == 2 && bytes[0] == 0xa5 && bytes[1] == 0x26);
+    return !m->send_fail;
+}
+static int stock_receive(void *ctx, uint8_t *bytes, size_t count, unsigned ms)
+{
+    mock_io_t *m = ctx;
+    assert(m->step++ == 1 && count == 4 && ms == 30);
+    bytes[0]=1; bytes[1]=2; bytes[2]=3; bytes[3]=m->checksum;
+    return m->reply_count;
+}
 int main(void)
 {
     uint8_t req[2];
@@ -223,5 +248,22 @@ int main(void)
     fake = (fake_t){0};
     dp_meter_sweep_observed(&s, fake_read, &fake, &diag);
     assert(diag.valid_mask == 0x7fff && !diag.mismatch_mask && s.status == DP_METER_FRESH);
+    for (unsigned i = 0; i <= DP_METER_STOCK_BURST_COUNT; ++i) {
+        fake = (fake_t){.fail_at=i};
+        unsigned expected = i ? 0x3fu ^ (1u << (i-1)) : 0x3fu;
+        assert(dp_meter_stock_burst(stock_read, &fake) == expected);
+        assert(fake.calls == DP_METER_STOCK_BURST_COUNT);
+    }
+    const dp_meter_io_t stock_io = {.ctx=&mock, .send=stock_send, .receive=stock_receive};
+    mock = (mock_io_t){.reply_count=4,.checksum=0x2e};
+    assert(dp_meter_stock_transaction(&stock_io,0x26,3,&value,&tx));
+    assert(mock.step == 2 && !tx.guard_attempted && value == 0x010203);
+    mock = (mock_io_t){.reply_count=0};
+    assert(!dp_meter_stock_transaction(&stock_io,0x26,3,&value,&tx) && tx.result==DP_METER_TX_TIMEOUT);
+    mock = (mock_io_t){.reply_count=4,.checksum=0x2f};
+    assert(!dp_meter_stock_transaction(&stock_io,0x26,3,&value,&tx) && tx.result==DP_METER_TX_CHECKSUM);
+    mock = (mock_io_t){0};
+    assert(!dp_meter_stock_transaction(&stock_io,0x28,3,&value,&tx) && mock.step==0);
+    assert(!dp_meter_stock_transaction(&stock_io,0x42,2,&value,&tx) && mock.step==0);
     return 0;
 }

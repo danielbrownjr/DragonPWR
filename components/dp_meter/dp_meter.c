@@ -10,6 +10,7 @@
 #include "freertos/queue.h"
 #include "soc/uart_reg.h"
 #include "soc/soc.h"
+#include "driver/gpio.h"
 
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static dp_meter_snapshot_t latest;
@@ -38,16 +39,6 @@ static void drain_events(void)
     }
 }
 
-static bool flush_rx(void *ctx)
-{
-    (void)ctx;
-    size_t buffered = 0;
-    if (uart_get_buffered_data_len(DP_METER_UART, &buffered) == ESP_OK)
-        working.preflush_bytes += (uint32_t)buffered;
-    else ++working.preflush_query_errors;
-    return uart_flush_input(DP_METER_UART) == ESP_OK;
-}
-
 static bool send_request(void *ctx, const uint8_t *bytes, size_t count)
 {
     (void)ctx;
@@ -60,9 +51,8 @@ static int receive_reply(void *ctx, uint8_t *bytes, size_t count, unsigned timeo
 {
     (void)ctx;
     int n = uart_read_bytes(DP_METER_UART, bytes, count,
-                           pdMS_TO_TICKS(timeout_ms) + 1);
-    if (timeout_ms == 80) rx_us = esp_timer_get_time();
-    else guard_us = esp_timer_get_time();
+                           pdMS_TO_TICKS(timeout_ms));
+    rx_us = esp_timer_get_time();
     return n;
 }
 
@@ -70,12 +60,13 @@ static bool read_reg(void *ctx, uint8_t reg, size_t width, uint32_t *value)
 {
     (void)ctx;
     const dp_meter_io_t io = {
-        .flush = flush_rx, .send = send_request, .receive = receive_reply,
+        .send = send_request, .receive = receive_reply,
     };
     dp_meter_tx_diag_t tx;
     send_us = rx_us = guard_us = 0;
-    bool ok = dp_meter_transaction_observed(&io, reg, width, value, &tx);
+    bool ok = dp_meter_stock_transaction(&io, reg, width, value, &tx);
     ++working.transaction_counts[tx.result];
+    if (read_index >= DP_METER_STOCK_BURST_COUNT) return false;
     ++working.position_attempts[read_index];
     if (tx.result == DP_METER_TX_TIMEOUT) {
         ++working.position_timeouts[read_index];
@@ -95,7 +86,7 @@ static bool read_reg(void *ctx, uint8_t reg, size_t width, uint32_t *value)
         working.last_failure = tx;
         working.failed_read_index = read_index;
     }
-    else prior_success_us = guard_us;
+    else prior_success_us = rx_us;
     drain_events();
     return ok;
 }
@@ -103,41 +94,40 @@ static bool read_reg(void *ctx, uint8_t reg, size_t width, uint32_t *value)
 static void meter_task(void *arg)
 {
     (void)arg;
+    TickType_t last = xTaskGetTickCount();
     for (;;) {
-        dp_meter_snapshot_t s = {0};
-        // No special commands, energy or clear-on-read interrupt registers.
-        // Configuration and coefficients are observed on every poll.
+        /* Stock start-to-start gate, approximately 100 ticks. */
+        TickType_t now = xTaskGetTickCount();
+        if ((TickType_t)(now - last) < pdMS_TO_TICKS(1000)) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        last = now;
+        dp_meter_snapshot_t s = {.status = DP_METER_INVALID};
         read_index = 0;
         working.attempt_us = esp_timer_get_time();
         portENTER_CRITICAL(&lock);
         diagnostics.attempt_us = working.attempt_us;
         portEXIT_CRITICAL(&lock);
-        dp_meter_sweep_observed(&s, read_reg, NULL, &working.sweep);
+        working.burst_success_mask = dp_meter_stock_burst(read_reg, NULL);
         s.sampled_us = esp_timer_get_time();
         drain_events();
         ++working.sweeps;
         working.completed_us = s.sampled_us;
         working.frame_monitor_enabled = frame_monitor_enabled;
-        if (s.status == DP_METER_FRESH) {
+        if (working.burst_success_mask == 0x3fu) {
             ++working.successful_sweeps;
             working.success_us = s.sampled_us;
         } else {
             working.failure_us = s.sampled_us;
-            working.failure_sweep = working.sweep;
-            working.failed_partial = s;
-            if (working.sweep.mismatch_mask) {
-                ++working.config_mismatches;
-                working.failed_read_index = 0;
-                working.last_failure = (dp_meter_tx_diag_t){0};
-                working.last_send_us = working.last_rx_us = working.last_guard_us = working.prior_success_us = 0;
-            }
         }
+        /* No configuration/coefficient qualification: never publish scaled data. */
         working.stack_high_water = uxTaskGetStackHighWaterMark(NULL);
         portENTER_CRITICAL(&lock);
         latest = s;
         diagnostics = working;
         portEXIT_CRITICAL(&lock);
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
 
@@ -150,12 +140,16 @@ esp_err_t dp_meter_start(void)
         .parity = UART_PARITY_EVEN, .stop_bits = UART_STOP_BITS_1,
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, .source_clk = UART_SCLK_DEFAULT,
     };
-    esp_err_t err = uart_driver_install(DP_METER_UART, 256, 0, 16, &uart_events, 0);
-    if (err != ESP_OK) return err;
-    err = uart_param_config(DP_METER_UART, &cfg);
+    esp_err_t err = uart_param_config(DP_METER_UART, &cfg);
+    if (err == ESP_OK) err = gpio_set_level(DP_PIN_METER_TX, 1);
     if (err == ESP_OK)
         err = uart_set_pin(DP_METER_UART, DP_PIN_METER_TX, DP_PIN_METER_RX,
                            UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    if (err == ESP_OK) err = gpio_pullup_en(DP_PIN_METER_RX);
+    if (err != ESP_OK) return err;
+    /* Retain queue and framing IRQ for observation; stock has neither. */
+    err = uart_driver_install(DP_METER_UART, 256, 256, 16, &uart_events, 0);
+    if (err != ESP_OK) return err;
     if (err == ESP_OK) {
         frame_monitor_enabled = uart_enable_intr_mask(DP_METER_UART, UART_FRM_ERR_INT_ENA_M) == ESP_OK &&
             (REG_READ(UART_INT_ENA_REG(DP_METER_UART)) & UART_FRM_ERR_INT_ENA_M) != 0;
