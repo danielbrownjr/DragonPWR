@@ -350,7 +350,11 @@ Legacy preflush/guard fields are inactive in this variant, not quiet-wire eviden
 resync_attempts counts failure-path drain passes, resync_discarded_bytes counts
 bytes actually read and discarded, and resync_deferred counts passes that
 could not establish empty RX. Deferred passes send no request and are not
-counted as completed sweeps. UART DATA totals can include discarded bytes.
+counted as completed sweeps. During deferral, `attempt_us` and `completed_us`
+retain the most recent acquisition timestamps. Use the boot-local response time
+`now_us` and the advancing `resync_attempts` and `resync_deferred` counters to
+observe diagnostic progress while acquisition is deferred. UART DATA totals
+can include discarded bytes.
 
 Transaction counters classify each attempted read. The retained last_failure
 records the latest failed sweep, including read_index (1–15, zero for a
