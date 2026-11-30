@@ -6,7 +6,9 @@ typedef struct { unsigned calls, fail_at; bool change; } fake_t;
 static bool fake_read(void *ctx, uint8_t reg, size_t width, uint32_t *value)
 {
     fake_t *f = ctx;
+    const uint8_t order[] = {0x00,0x01,0x13,0x02,0x72,0x70,0x73,0x26,0x24,0x2c,0x23,0x00,0x01,0x02,0x13};
     uint8_t req[2];
+    assert(f->calls < 15 && reg == order[f->calls]);
     assert(dp_meter_request(reg, width, req));
     if (++f->calls == f->fail_at) return false;
     *value = (reg == 0 && f->change && f->calls > 11) ? 1u : reg;
@@ -14,7 +16,7 @@ static bool fake_read(void *ctx, uint8_t reg, size_t width, uint32_t *value)
 }
 typedef struct {
     unsigned step;
-    bool flush_fail, send_fail, extra;
+    bool flush_fail, send_fail, extra, guard_error;
     int reply_count;
     uint8_t checksum;
 } mock_io_t;
@@ -42,10 +44,83 @@ static int mock_receive(void *ctx, uint8_t *bytes, size_t count, unsigned ms)
     }
     assert(m->step == 4 && count == 1 && ms == 5);
     if (m->extra) bytes[0] = 0xff;
-    return m->extra ? 1 : 0;
+    return m->guard_error ? -1 : m->extra ? 1 : 0;
 }
+static bool stock_read(void *ctx, uint8_t reg, size_t width, uint32_t *value)
+{
+    fake_t *f = ctx;
+    const uint8_t order[] = {0x26,0x24,0x2c,0x25,0x23,0x00};
+    const size_t widths[] = {3,3,4,3,2,2};
+    assert(f->calls < DP_METER_STOCK_BURST_COUNT);
+    assert(reg == order[f->calls] && width == widths[f->calls]);
+    uint8_t req[2];
+    assert(dp_meter_request(reg, width, req));
+    *value = reg;
+    return ++f->calls != f->fail_at;
+}
+static bool stock_send(void *ctx, const uint8_t *bytes, size_t count)
+{
+    mock_io_t *m = ctx;
+    assert(m->step++ == 0 && count == 2 && bytes[0] == 0xa5 && bytes[1] == 0x26);
+    return !m->send_fail;
+}
+static int stock_receive(void *ctx, uint8_t *bytes, size_t count, unsigned ms)
+{
+    mock_io_t *m = ctx;
+    assert(m->step++ == 1 && count == 4 && ms == 30);
+    bytes[0]=1; bytes[1]=2; bytes[2]=3; bytes[3]=m->checksum;
+    return m->reply_count;
+}
+/* A late position-2 response remains in RX through the idle interval.
+ * Without recovery the following position-1 checksum deterministically fails. */
+typedef struct { uint8_t ring[320]; size_t count; bool error; unsigned sends; } late_io_t;
+static bool late_send(void *ctx, const uint8_t *bytes, size_t count)
+{
+    late_io_t *m=ctx;
+    assert(count==2 && m->count+3<=sizeof(m->ring));
+    ++m->sends;
+    m->ring[m->count++]=0x0a;
+    m->ring[m->count++]=0x04;
+    m->ring[m->count++]=(uint8_t)~(bytes[0]+bytes[1]+0x0a+0x04);
+    return true;
+}
+static int late_receive(void *ctx, uint8_t *bytes, size_t count, unsigned ms)
+{
+    late_io_t *m=ctx;
+    assert(ms==0 || ms==30);
+    if(m->error)return -1;
+    size_t n=m->count<count?m->count:count;
+    for(size_t i=0;i<n;++i)bytes[i]=m->ring[i];
+    for(size_t i=n;i<m->count;++i)m->ring[i-n]=m->ring[i];
+    m->count-=n;
+    return (int)n;
+}
+static void test_resync(void)
+{
+    late_io_t m={0};
+    const dp_meter_io_t io={.ctx=&m,.send=late_send,.receive=late_receive};
+    const uint8_t prior[]={0xa5,0x01};
+    dp_meter_tx_diag_t d;
+    uint32_t value=0,discarded=0;
+    assert(late_send(&m,prior,2)); /* delayed response already buffered */
+    assert(!dp_meter_stock_transaction(&io,0x00,2,&value,&d));
+    assert(d.result==DP_METER_TX_CHECKSUM && m.count==3);
+    assert(dp_meter_resync_drain(&io,&discarded));
+    assert(discarded==3 && m.count==0 && m.sends==2);
+    assert(dp_meter_stock_transaction(&io,0x00,2,&value,&d));
+    assert(value==0x0a04 && m.count==0 && m.sends==3);
+    assert(dp_meter_resync_drain(&io,&discarded) && discarded==0);
+    m.count=sizeof(m.ring);
+    assert(!dp_meter_resync_drain(&io,&discarded) && discarded==256 && m.count==64);
+    assert(dp_meter_resync_drain(&io,&discarded) && discarded==64 && m.count==0);
+    m.error=true;
+    assert(!dp_meter_resync_drain(&io,&discarded) && discarded==0);
+    assert(m.sends==3);
+}
+
 int main(void)
 {
+    test_resync();
     uint8_t req[2];
     uint32_t value = 123;
     assert(dp_meter_request(0x26, 3, req));
@@ -178,5 +253,65 @@ int main(void)
     fake = (fake_t){.change = true};
     dp_meter_sweep(&s, fake_read, &fake);
     assert(s.status == DP_METER_INVALID);
+    dp_meter_tx_diag_t tx;
+    mock = (mock_io_t){.reply_count=4, .checksum=0x2f};
+    assert(!dp_meter_transaction_observed(&io, 0x26, 3, &value, &tx));
+    assert(tx.result == DP_METER_TX_CHECKSUM && tx.received == 4 &&
+           tx.reply[3] == 0x2f && tx.expected_checksum == 0x2e);
+    mock = (mock_io_t){.reply_count=4, .checksum=0x2e, .extra=true};
+    assert(!dp_meter_transaction_observed(&io, 0x26, 3, &value, &tx));
+    assert(tx.result == DP_METER_TX_TRAILING && tx.guard_byte == 0xff);
+    mock = (mock_io_t){.reply_count=0};
+    assert(!dp_meter_transaction_observed(&io, 0x26, 3, &value, &tx));
+    assert(tx.result == DP_METER_TX_TIMEOUT && !tx.guard_attempted);
+    mock = (mock_io_t){.reply_count=-1};
+    assert(!dp_meter_transaction_observed(&io, 0x26, 3, &value, &tx));
+    assert(tx.result == DP_METER_TX_RX_ERROR);
+    mock = (mock_io_t){.reply_count=2};
+    assert(!dp_meter_transaction_observed(&io, 0x26, 3, &value, &tx));
+    assert(tx.result == DP_METER_TX_LENGTH);
+    mock = (mock_io_t){.flush_fail=true};
+    assert(!dp_meter_transaction_observed(&io, 0x26, 3, &value, &tx));
+    assert(tx.result == DP_METER_TX_FLUSH);
+    mock = (mock_io_t){.send_fail=true};
+    assert(!dp_meter_transaction_observed(&io, 0x26, 3, &value, &tx));
+    assert(tx.result == DP_METER_TX_SEND);
+    assert(!dp_meter_transaction_observed(&io, 0x42, 2, &value, &tx));
+    assert(tx.result == DP_METER_TX_ARGUMENT);
+    mock = (mock_io_t){.reply_count=4, .checksum=0x2e, .guard_error=true};
+    assert(!dp_meter_transaction_observed(&io, 0x26, 3, &value, &tx));
+    assert(tx.result == DP_METER_TX_GUARD_ERROR && tx.guard_result == -1);
+    dp_meter_sweep_diag_t diag;
+    for (unsigned i = 1; i <= 15; ++i) {
+        fake = (fake_t){.fail_at=i};
+        dp_meter_sweep_observed(&s, fake_read, &fake, &diag);
+        const unsigned mask = i == 4 ? 0x0b : (1u << (i-1))-1;
+        assert(diag.valid_mask == mask && !diag.mismatch_mask);
+        assert(s.status == DP_METER_INVALID && fake.calls == i);
+    }
+    fake = (fake_t){.change=true};
+    dp_meter_sweep_observed(&s, fake_read, &fake, &diag);
+    assert(diag.valid_mask == 0x7fff && diag.mismatch_mask == 1);
+    assert(s.status == DP_METER_INVALID && diag.reread[0] == 1);
+    fake = (fake_t){0};
+    dp_meter_sweep_observed(&s, fake_read, &fake, &diag);
+    assert(diag.valid_mask == 0x7fff && !diag.mismatch_mask && s.status == DP_METER_FRESH);
+    for (unsigned i = 0; i <= DP_METER_STOCK_BURST_COUNT; ++i) {
+        fake = (fake_t){.fail_at=i};
+        unsigned expected = i ? 0x3fu ^ (1u << (i-1)) : 0x3fu;
+        assert(dp_meter_stock_burst(stock_read, &fake) == expected);
+        assert(fake.calls == DP_METER_STOCK_BURST_COUNT);
+    }
+    const dp_meter_io_t stock_io = {.ctx=&mock, .send=stock_send, .receive=stock_receive};
+    mock = (mock_io_t){.reply_count=4,.checksum=0x2e};
+    assert(dp_meter_stock_transaction(&stock_io,0x26,3,&value,&tx));
+    assert(mock.step == 2 && !tx.guard_attempted && value == 0x010203);
+    mock = (mock_io_t){.reply_count=0};
+    assert(!dp_meter_stock_transaction(&stock_io,0x26,3,&value,&tx) && tx.result==DP_METER_TX_TIMEOUT);
+    mock = (mock_io_t){.reply_count=4,.checksum=0x2f};
+    assert(!dp_meter_stock_transaction(&stock_io,0x26,3,&value,&tx) && tx.result==DP_METER_TX_CHECKSUM);
+    mock = (mock_io_t){0};
+    assert(!dp_meter_stock_transaction(&stock_io,0x28,3,&value,&tx) && mock.step==0);
+    assert(!dp_meter_stock_transaction(&stock_io,0x42,2,&value,&tx) && mock.step==0);
     return 0;
 }

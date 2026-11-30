@@ -39,11 +39,33 @@ Returns product identity and UI capabilities. Current fields include:
 
 - `product`, `display_name`
 - `version` and `firmware`
+- `api_version`: integer native product API compatibility version (currently `2`)
 - `device_id`, `boot_id`
 - optional `inactive_slot`
 - `capabilities`: V1 advertises `power_switch`, `usb_switch`, and `polling`.
   V2 currently advertises only `polling`.
 - `ui` descriptor
+
+#### Native API compatibility
+
+`api_version` identifies the product-local native HTTP contract, independently of
+firmware release numbering, `ui.schema`, and the route namespace. Version 2
+is the initial explicitly advertised contract. Adding optional fields,
+endpoints or capabilities without changing existing behavior does not change
+this number. Removing required fields or incompatibly changing field types,
+units, command semantics or required authorization increments it. Corrections
+to documented behavior do not by themselves require a version increment.
+Clients must ignore unknown optional fields and capabilities, and must not
+assume absent capabilities are supported.
+
+Clients should validate product identity and an explicitly supported integer
+API version before using native operations. A missing field identifies legacy,
+unversioned firmware: only deliberately supported legacy behavior may be used,
+with response validation and capability checks. Mutation requires explicit
+support for that legacy contract. A malformed or unsupported advertised
+version must disable native operations and must not trigger fallback to stock
+commands or compatibility telemetry. Shared dragon-core and UI contracts are
+not versioned by this field.
 
 ### `GET /api/v2/state`
 
@@ -151,12 +173,15 @@ uncalibrated_coefficient, invalid_reference, dc_mode, hpf_disabled,
 parun_disabled, frequency_disabled, no_frequency, frequency_out_of_range,
 voltage_unqualified, voltage_below_10v, frequency_unqualified, unavailable,
 invalid, stale and not_implemented. A numeric zero is distinct from null.
-Polls sleep one second between sweeps; the 80 ms per-read timeout is rounded
-up to ticks. A 5 ms trailing-byte guard (also rounded up to ticks) rejects
-extra bytes before the next request. Failure aborts the sweep and the next
-attempt follows a one-second sleep and RX flush. Arbitrarily delayed frames
-and UART parity/framing error events are not independently excluded by this
-protocol; checksum validation is not a substitute for electrical qualification.
+The 1000 ms start-to-start eligibility gate is evaluated in 500 ms sleeps
+(about 1.26 s observed cadence with a complete sweep). UART is configured
+before driver installation with 256-byte RX/TX rings, RX pull-up and a
+three-tick receive wait. No routine preflush or trailing guard is used.
+A failed transaction aborts the sweep. Before the next request, a bounded
+zero-wait RX drain discards late bytes; if the drain budget is exhausted,
+a driver query fails or RX remains nonempty, acquisition is deferred.
+Arbitrarily delayed frames and checksum-valid misattribution remain
+possible; checksum validation is not a substitute for electrical qualification.
 No energy or clear-on-read interrupt registers are accessed.
 No metering-based power policy is implemented.
 
@@ -308,3 +333,45 @@ blocks overlapping lab ownership. The response reports the commanded level
 and duration but `physical_ac_state: null`. This route is **not** a production
 power API or proof of safe reset/output isolation. See
 [V2 experimental switching](V2_EXPERIMENTAL_SWITCHING.md).
+
+### `GET /api/v2/diag/meter` (experimental V1 diagnostics)
+
+Public read-only LAN diagnostic, like native state; no control header required.
+V2 returns 404. This GET copies a bounded RAM snapshot;
+it does not issue UART requests, reset counters, write registers or alter outputs.
+Boot-local counters wrap modulo 2^32. The attempt, completed, success and
+failure timestamps are monotonic microseconds since boot (zero means no event).
+The attempt timestamp may be newer than the last completed snapshot. Counts
+and partial data are published at sweep completion. Stack high-water is the
+ESP-IDF task API's reported value. UART event counts are best-effort observations
+from a bounded 16-entry queue; saturation or disabled interrupt sources may
+lose events, and zero does not prove absence of framing/parity errors.
+Legacy preflush/guard fields are inactive in this variant, not quiet-wire evidence.
+resync_attempts counts failure-path drain passes, resync_discarded_bytes counts
+bytes actually read and discarded, and resync_deferred counts passes that
+could not establish empty RX. Deferred passes send no request and are not
+counted as completed sweeps. During deferral, `attempt_us` and `completed_us`
+retain the most recent acquisition timestamps. Use the boot-local response time
+`now_us` and the advancing `resync_attempts` and `resync_deferred` counters to
+observe diagnostic progress while acquisition is deferred. UART DATA totals
+can include discarded bytes.
+
+Transaction counters classify each attempted read. The retained last_failure
+records the latest failed sweep, including read_index (1–15, zero for a
+configuration mismatch), reason, bounded reply bytes, receive/guard result
+when attempted, expected checksum when computed, and observed configuration
+before/after. valid_mask bits 0–14 correspond to canonical logical order;
+mismatch_mask bits 0–3 correspond to SYSCON, EMUCON, HFConst, EMUCON2.
+Missing configuration keys were not successfully read. These diagnostics
+are not qualified measurements. The native state meter validity and
+read-only allowlist remain unchanged. Instrumentation may perturb timing;
+compare behavior with the uninstrumented baseline.
+
+Experimental timing diagnostics add boot-relative now_us, per-position cumulative attempts/timeouts, UART DATA event/byte and BREAK counts, frame-monitor enable readback, and retained failure API-return timestamps. Timeout FIFO occupancy, raw/enabled interrupt masks and optional ring length are non-atomic observations after the receive call, not wire traces. Event counts are lossy. No FIFO data is consumed by diagnostics. Zero timestamp means not reached. Position indexes are one-based, counters wrap as before.
+
+Experiment stock_transport_full_sweep_resync retains the B physical order
+00 01 13 02 72 70 73 26 24 2C 23 00 01 02 13 and D transport/scheduling.
+Position counters and failed read_index follow physical request order;
+valid_mask uses canonical logical register bits. Reread order is unchanged.
+The recovery drain is used only following a transaction failure, not a
+configuration mismatch or successful sweep.

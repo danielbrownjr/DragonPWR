@@ -13,8 +13,12 @@ on:
       - scripts/test_v2_gpio7_experiment.py
       - main/**
       - components/**
+      - tests/meter_task/**
+      - tests/test_meter_task.py
       - tests/test_meter_protocol.c
       - tests/test_meter_json.c
+      - tests/test_native_api_version.py
+      - tests/test_meter_diagnostics.py
       - docs/API.md
       - tests/check_dc_ui_pin.py
       - tests/test_dragon_core_source_policy.py
@@ -35,8 +39,12 @@ on:
       - sdkconfig.defaults
       - main/**
       - components/**
+      - tests/meter_task/**
+      - tests/test_meter_task.py
       - tests/test_meter_protocol.c
       - tests/test_meter_json.c
+      - tests/test_native_api_version.py
+      - tests/test_meter_diagnostics.py
       - docs/API.md
       - tests/check_dc_ui_pin.py
       - tests/test_dragon_core_source_policy.py
@@ -84,6 +92,17 @@ jobs:
             components/dp_portal/dp_meter_json.c tests/test_meter_json.c \
             $(pkg-config --libs libcjson) -o /tmp/test_meter_json
           /tmp/test_meter_json
+
+      - name: Execute C2 meter-task UART recovery regression
+        env:
+          CC: clang
+        run: python3 tests/test_meter_task.py
+
+      - name: Execute native info API version contract test
+        run: python3 tests/test_native_api_version.py
+
+      - name: Execute native meter diagnostic endpoint tests
+        run: python3 tests/test_meter_diagnostics.py
 
       - name: Check unsupported events route contract
         run: python3 tests/check_events_route.py
